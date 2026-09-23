@@ -131,6 +131,32 @@ router.post('/webhook', async (req, res) => {
               }
               await message.save();
 
+              // Update Order whatsappNotification if linked
+              if (message.orderId) {
+                const Order = require('../models/Order');
+                const typeMap = {
+                  order_confirmation: 'orderConfirmation',
+                  order_shipped: 'shipped',
+                  order_out_for_delivery: 'outForDelivery',
+                  order_delivered: 'delivered',
+                  order_cancelled: 'cancelled',
+                };
+                const eventKey = typeMap[message.templateName] || typeMap[message.messageType];
+                if (eventKey) {
+                  const updateObj = {
+                    [`whatsappNotification.${eventKey}.status`]: status,
+                  };
+                  if (status === 'sent' || status === 'delivered') {
+                    updateObj[`whatsappNotification.${eventKey}.sentAt`] = timestamp;
+                    updateObj[`whatsappNotification.${eventKey}.error`] = null;
+                  }
+                  if (status === 'failed') {
+                    updateObj[`whatsappNotification.${eventKey}.error`] = message.errorMessage || 'Delivery failed';
+                  }
+                  await Order.findByIdAndUpdate(message.orderId, { $set: updateObj });
+                }
+              }
+
               // Update parent Lead status if linked
               if (message.leadId) {
                 await Lead.findByIdAndUpdate(message.leadId, { whatsappStatus: status });

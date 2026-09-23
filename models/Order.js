@@ -7,6 +7,12 @@ const orderSchema = new mongoose.Schema(
       ref: 'User',
       required: false,
     },
+    orderNumber: {
+      type: String,
+      unique: true,
+      sparse: true,
+      index: true,
+    },
     orderItems: [
       {
         product: {
@@ -47,6 +53,26 @@ const orderSchema = new mongoose.Schema(
       required: true,
       enum: ['card', 'upi', 'cod', 'razorpay', 'netbanking', 'wallet', 'online'],
     },
+    paymentStatus: {
+      type: String,
+      enum: ['pending', 'paid', 'failed', 'refunded'],
+      default: 'pending',
+      index: true,
+    },
+    razorpayOrderId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    razorpayPaymentId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    razorpaySignature: {
+      type: String,
+      default: null,
+    },
     paymentResult: {
       id: String,
       status: String,
@@ -56,6 +82,10 @@ const orderSchema = new mongoose.Schema(
     itemsPrice: {
       type: Number,
       required: true,
+      default: 0.0,
+    },
+    discount: {
+      type: Number,
       default: 0.0,
     },
     shippingPrice: {
@@ -225,6 +255,78 @@ const orderSchema = new mongoose.Schema(
         eventId: { type: String, default: null },
       },
     ],
+
+    whatsappUrl: {
+      type: String,
+      default: null,
+    },
+    customerWhatsappUrl: {
+      type: String,
+      default: null,
+    },
+    adminWhatsappUrl: {
+      type: String,
+      default: null,
+    },
+    whatsappMessage: {
+      type: String,
+      default: null,
+    },
+
+    // ── WhatsApp Notification Tracking ─────────────────────────────────────
+    whatsappNotification: {
+      orderConfirmation: {
+        status: {
+          type: String,
+          enum: ['pending', 'sent', 'failed', 'skipped'],
+          default: 'pending',
+        },
+        messageId: { type: String, default: null },
+        sentAt: { type: Date, default: null },
+        error: { type: String, default: null },
+        directWaUrl: { type: String, default: null },
+      },
+      shipped: {
+        status: {
+          type: String,
+          enum: ['pending', 'sent', 'failed', 'skipped'],
+          default: 'pending',
+        },
+        messageId: { type: String, default: null },
+        sentAt: { type: Date, default: null },
+        error: { type: String, default: null },
+      },
+      outForDelivery: {
+        status: {
+          type: String,
+          enum: ['pending', 'sent', 'failed', 'skipped'],
+          default: 'pending',
+        },
+        messageId: { type: String, default: null },
+        sentAt: { type: Date, default: null },
+        error: { type: String, default: null },
+      },
+      delivered: {
+        status: {
+          type: String,
+          enum: ['pending', 'sent', 'failed', 'skipped'],
+          default: 'pending',
+        },
+        messageId: { type: String, default: null },
+        sentAt: { type: Date, default: null },
+        error: { type: String, default: null },
+      },
+      cancelled: {
+        status: {
+          type: String,
+          enum: ['pending', 'sent', 'failed', 'skipped'],
+          default: 'pending',
+        },
+        messageId: { type: String, default: null },
+        sentAt: { type: Date, default: null },
+        error: { type: String, default: null },
+      },
+    },
   },
   {
     timestamps: true,
@@ -341,6 +443,33 @@ orderSchema.virtual('shipping_address').get(function () {
     state: sa.state || '',
     pincode: sa.pincode || sa.pin || '',
   };
+});
+
+orderSchema.virtual('orderId').get(function () {
+  return this.orderNumber || String(this._id);
+});
+
+orderSchema.virtual('trackingLink').get(function () {
+  const num = this.orderNumber || String(this._id);
+  return `https://www.bovato.in/orders/${num}`;
+});
+
+orderSchema.virtual('formattedTotal').get(function () {
+  return `₹${Math.round(this.totalPrice || 0)}`;
+});
+
+// Pre-save hook to ensure orderNumber and sync payment status
+orderSchema.pre('save', function (next) {
+  if (!this.orderNumber) {
+    const randomSuffix = Math.floor(10000 + Math.random() * 90000);
+    this.orderNumber = `BVT${randomSuffix}`;
+  }
+  if (this.isPaid && this.paymentStatus !== 'paid') {
+    this.paymentStatus = 'paid';
+  } else if (!this.isPaid && this.paymentStatus === 'paid') {
+    this.isPaid = true;
+  }
+  next();
 });
 
 module.exports = mongoose.model('Order', orderSchema);

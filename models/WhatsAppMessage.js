@@ -43,6 +43,7 @@ const whatsAppMessageSchema = new mongoose.Schema(
         'order_confirmed',
         'order_processing',
         'order_shipped',
+        'order_out_for_delivery',
         'order_delivered',
         'order_cancelled',
         'order_confirmation',

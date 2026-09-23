@@ -3,6 +3,7 @@ const asyncHandler = require('express-async-handler');
 const Product = require('../models/Product');
 const Order = require('../models/Order');
 const shiprocketService = require('../services/shiprocketService');
+const { sendOrderShippedWhatsApp } = require('../services/whatsappService');
 const { protect, admin, optionalAuth } = require('../middleware/authMiddleware');
 
 const router = express.Router();
@@ -179,6 +180,13 @@ router.post(
       order.shippedAt = Date.now();
       order.shippingError = null;
       await order.save();
+
+      // Trigger automatic WhatsApp shipped notification with AWB tracking
+      try {
+        await sendOrderShippedWhatsApp({ order });
+      } catch (waErr) {
+        console.warn('[WHATSAPP] AWB notification error:', waErr.message);
+      }
 
       res.json({
         success: true,

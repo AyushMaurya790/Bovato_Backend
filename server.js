@@ -116,6 +116,17 @@ app.use('/api/reels', require('./routes/reelRoutes'));
 app.use('/api/shipping', require('./routes/shippingRoutes'));
 app.use('/api/rewards', require('./routes/rewardRoutes'));
 app.use('/api/webhooks', require('./routes/webhookRoutes'));
+app.use('/api/shiprocket', require('./routes/webhookRoutes'));
+app.use('/api/shiprocket/webhook', require('./routes/webhookRoutes'));
+app.use('/api/seo', require('./routes/seoRoutes'));
+app.get('/sitemap.xml', (req, res, next) => {
+  req.url = '/sitemap.xml';
+  return require('./routes/seoRoutes')(req, res, next);
+});
+app.get('/robots.txt', (req, res, next) => {
+  req.url = '/robots.txt';
+  return require('./routes/seoRoutes')(req, res, next);
+});
 
 // Meta WhatsApp Cloud API Webhook (GET & POST /webhook)
 const metaWebhookRoutes = require('./routes/metaWebhookRoutes');

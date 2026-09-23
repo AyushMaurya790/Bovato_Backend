@@ -60,29 +60,29 @@ async function getWhatsAppConfig() {
   }
 
   const phoneNumberId =
-    dbSettings?.phoneNumberId?.trim() ||
     process.env.WHATSAPP_PHONE_NUMBER_ID ||
-    '1357890114067093';
+    dbSettings?.phoneNumberId?.trim() ||
+    '';
 
   const businessAccountId =
-    dbSettings?.businessAccountId?.trim() ||
     process.env.WHATSAPP_BUSINESS_ACCOUNT_ID ||
-    '2161354898125389';
+    dbSettings?.businessAccountId?.trim() ||
+    '';
 
   const accessToken =
-    dbSettings?.accessToken?.trim() ||
     process.env.WHATSAPP_ACCESS_TOKEN ||
+    dbSettings?.accessToken?.trim() ||
     '';
 
   const verifyToken =
-    dbSettings?.verifyToken?.trim() ||
     process.env.WHATSAPP_VERIFY_TOKEN ||
+    dbSettings?.verifyToken?.trim() ||
     'bovato_whatsapp_verify_token_2026';
 
   const apiVersion =
-    dbSettings?.apiVersion?.trim() ||
     process.env.WHATSAPP_API_VERSION ||
-    'v20.0';
+    dbSettings?.apiVersion?.trim() ||
+    'v25.0';
 
   const isEnabled = dbSettings ? dbSettings.isEnabled : true;
 
@@ -171,27 +171,554 @@ async function dispatchMetaMessage({
     }
   }
 
-  // Simulation Mode (Used during development before access token is added)
-  const simulatedId = `wamid.SIMULATED_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  console.log(`⚡ [WHATSAPP SIMULATION] Message dispatched to +${toDigits} (Token not provided yet)`);
   return {
-    success: true,
-    providerMessageId: simulatedId,
-    dispatchedVia: 'Simulation_Dev_Mode',
-    rawResponse: { simulated: true, to: toDigits, time: new Date() },
+    success: false,
+    error: 'WhatsApp access token or phone number ID is missing',
+    dispatchedVia: 'Not_Dispatched',
   };
 }
 
 /**
- * 1. Send Automated Order Status Notification with Strict Deduplication
- * Triggered on order status transitions: confirmed, processing, shipped, delivered, cancelled
+ * Helper to update order.whatsappNotification status safely in MongoDB and memory
+ */
+async function updateOrderNotificationStatus(order, eventKey, status, messageId = null, error = null) {
+  try {
+    const OrderModel = require('../models/Order');
+    const updateObj = {
+      [`whatsappNotification.${eventKey}.status`]: status,
+      [`whatsappNotification.${eventKey}.messageId`]: messageId || null,
+      [`whatsappNotification.${eventKey}.sentAt`]: status === 'sent' ? new Date() : null,
+      [`whatsappNotification.${eventKey}.error`]: error || null,
+    };
+
+    if (order._id) {
+      await OrderModel.findByIdAndUpdate(order._id, { $set: updateObj });
+    }
+
+    if (order.whatsappNotification) {
+      order.whatsappNotification[eventKey] = {
+        status,
+        messageId: messageId || null,
+        sentAt: status === 'sent' ? new Date() : null,
+        error: error || null,
+      };
+    }
+  } catch (err) {
+    console.warn(`[WHATSAPP] Failed to update order notification status:`, err.message);
+  }
+}
+
+/**
+ * Dispatch Meta WhatsApp Template Message via Official Cloud API
+ */
+async function sendMetaTemplateMessage({
+  toDigits,
+  templateName,
+  languageCode = 'en',
+  bodyParams = [],
+  headerParams = [],
+  buttonParams = [],
+}) {
+  const components = [];
+
+  if (headerParams && headerParams.length > 0) {
+    components.push({
+      type: 'header',
+      parameters: headerParams.map((p) => (typeof p === 'object' ? p : { type: 'text', text: String(p !== undefined && p !== null ? p : '') })),
+    });
+  }
+
+  if (bodyParams && bodyParams.length > 0) {
+    components.push({
+      type: 'body',
+      parameters: bodyParams.map((p) => (typeof p === 'object' ? p : { type: 'text', text: String(p !== undefined && p !== null ? p : '') })),
+    });
+  }
+
+  if (buttonParams && buttonParams.length > 0) {
+    buttonParams.forEach((btn, index) => {
+      components.push({
+        type: 'button',
+        sub_type: btn.sub_type || 'url',
+        index: String(index),
+        parameters: btn.parameters || [{ type: 'text', text: String(btn.text || '') }],
+      });
+    });
+  }
+
+  const templatePayload = {
+    name: templateName,
+    language: { code: languageCode },
+    components,
+  };
+
+  let res = await dispatchMetaMessage({
+    toDigits,
+    templatePayload,
+  });
+
+  // Language fallback: If languageCode 'en' fails with 132001 (not translated in that lang), try 'en_US'
+  if (!res.success && res.errorCode === 132001 && languageCode === 'en') {
+    templatePayload.language.code = 'en_US';
+    res = await dispatchMetaMessage({
+      toDigits,
+      templatePayload,
+    });
+  }
+
+  return res;
+}
+
+/**
+ * 1. Send WhatsApp Order Confirmation via Meta Cloud API
+ * Template: order_confirmation
+ * Variables: {{1}} = Order Number, {{2}} = Formatted Total, {{3}} = Tracking URL
+ */
+async function sendOrderConfirmationWhatsApp({ order, force = false }) {
+  if (!order) return { success: false, error: 'Order object is required' };
+
+  if (!force && order.whatsappNotification?.orderConfirmation?.status === 'sent') {
+    console.log(`[WHATSAPP DEDUP] Order #${order.orderNumber || order._id} confirmation already sent. Skipping.`);
+    return { success: true, skipped: true, reason: 'already_sent' };
+  }
+
+  const phone = order.shippingAddress?.phone || order.contactInfo?.phone;
+  if (!phone) {
+    const error = 'No recipient phone number on order';
+    await updateOrderNotificationStatus(order, 'orderConfirmation', 'failed', null, error);
+    return { success: false, error };
+  }
+
+  const { digits, e164, isValid } = normalizeToE164(phone);
+  if (!isValid) {
+    const error = `Invalid phone number: ${phone}`;
+    await updateOrderNotificationStatus(order, 'orderConfirmation', 'failed', null, error);
+    return { success: false, error };
+  }
+
+  const customerName = order.shippingAddress?.recipient_name || order.shippingAddress?.name || 'Customer';
+  const orderNumber = order.orderNumber || String(order._id).slice(-8).toUpperCase();
+  const formattedTotal = order.formattedTotal || `₹${order.totalPrice || 0}`;
+  const trackingUrl = order.trackingLink || `https://www.bovato.in/orders/${orderNumber}`;
+  const paymentMethodUpper = (order.paymentMethod || 'COD').toUpperCase();
+
+  const items = order.orderItems || order.items || [];
+  const itemsText = items.map(i => `  • ${i.name} × ${i.qty || 1} (₹${i.price})`).join('\n') || '  • BOVATO Grooming Essentials';
+
+  const addressText = [
+    order.shippingAddress?.line1 || order.shippingAddress?.address || '',
+    order.shippingAddress?.city || '',
+    order.shippingAddress?.state || '',
+    order.shippingAddress?.pincode || order.shippingAddress?.pin || '',
+  ].filter(Boolean).join(', ');
+
+  // Rich confirmation message for customer
+  const confirmationMsg = `🌿 *BOVATO — Order Confirmed!* 🌿\n\nHi ${customerName} 👋,\nThank you for choosing *BOVATO*! Your order has been placed successfully.\n\n🛍️ *Order Number:* #${orderNumber}\n💰 *Total Amount:* ${formattedTotal}\n💳 *Payment Method:* ${paymentMethodUpper}\n\n📦 *Items Ordered:*\n${itemsText}\n\n📍 *Delivery Address:*\n${addressText}\n\n🚚 *Shipment:* Registered via Shiprocket\n${order.awbCode ? `📦 *AWB Tracking:* ${order.awbCode}\n` : ''}🌐 *Live Tracking:* ${trackingUrl}\n\nOur team is packing your order with utmost care. If you have any questions or need grooming advice, reply directly to this chat! ✨`;
+
+  // WhatsApp link to send confirmation to BOVATO Official (+91 83686 20200)
+  const bovatoOfficialWaUrl = `https://wa.me/918368620200?text=${encodeURIComponent(
+    `🌿 *BOVATO — Order Confirmation* 🌿\n\nHi BOVATO! I have placed Order #${orderNumber}.\n\n👤 *Customer:* ${customerName}\n📱 *Phone:* ${phone}\n💰 *Total:* ${formattedTotal} (${paymentMethodUpper})\n\n📦 *Items:*\n${itemsText}\n\n📍 *Delivery Address:*\n${addressText}\n\nPlease confirm my order and share shipment tracking updates here! 🚀`
+  )}`;
+
+  // Direct WhatsApp link to message the customer
+  const customerWaUrl = `https://wa.me/${digits}?text=${encodeURIComponent(confirmationMsg)}`;
+
+  // Try Meta Cloud API template dispatch if configured
+  let dispatchResult = { success: false, error: 'Template dispatch deferred' };
+  try {
+    // Summary of items for template parameter {{3}}
+    const itemsSummary = items.map(i => `${i.name} x ${i.qty || 1}`).join(', ') || 'BOVATO Grooming Essentials';
+
+    // Send order_confirmation template
+    dispatchResult = await sendMetaTemplateMessage({
+      toDigits: digits,
+      templateName: process.env.WHATSAPP_TEMPLATE_NAME || 'order_confirmation',
+      languageCode: process.env.WHATSAPP_TEMPLATE_LANG || process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'en',
+      bodyParams: [customerName, orderNumber, itemsSummary, trackingUrl],
+    });
+  } catch (metaErr) {
+    console.warn('[WHATSAPP] Meta template attempt note:', metaErr.message);
+  }
+
+  const waStatus = dispatchResult.success ? 'sent' : 'failed';
+
+  await updateOrderNotificationStatus(
+    order,
+    'orderConfirmation',
+    waStatus,
+    dispatchResult.providerMessageId,
+    dispatchResult.error
+  );
+
+  order.whatsappUrl = bovatoOfficialWaUrl;
+  order.customerWhatsappUrl = customerWaUrl;
+  order.adminWhatsappUrl = bovatoOfficialWaUrl;
+  order.whatsappMessage = confirmationMsg;
+
+  try {
+    const OrderModel = require('../models/Order');
+    if (order._id) {
+      await OrderModel.findByIdAndUpdate(order._id, {
+        $set: {
+          whatsappUrl: bovatoOfficialWaUrl,
+          customerWhatsappUrl: customerWaUrl,
+          adminWhatsappUrl: bovatoOfficialWaUrl,
+          whatsappMessage: confirmationMsg,
+          'whatsappNotification.orderConfirmation.directWaUrl': bovatoOfficialWaUrl,
+          'whatsappNotification.orderConfirmation.customerWaUrl': customerWaUrl,
+        },
+      });
+    }
+    if (order.whatsappNotification?.orderConfirmation) {
+      order.whatsappNotification.orderConfirmation.directWaUrl = bovatoOfficialWaUrl;
+      order.whatsappNotification.orderConfirmation.customerWaUrl = customerWaUrl;
+    }
+  } catch (syncErr) {
+    console.warn('[WHATSAPP] Failed to sync direct WhatsApp link to order:', syncErr.message);
+  }
+
+  try {
+    await WhatsAppMessage.create({
+      orderId: order._id,
+      phone: e164,
+      templateName: 'order_confirmation',
+      messageType: 'order_confirmed',
+      status: waStatus,
+      providerMessageId: dispatchResult.providerMessageId || '',
+      messageBody: confirmationMsg,
+      sentAt: dispatchResult.success ? new Date() : undefined,
+      failedAt: dispatchResult.success ? undefined : new Date(),
+      errorMessage: dispatchResult.error || '',
+      rawResponse: dispatchResult.rawResponse,
+    });
+  } catch (err) {
+    console.warn('[WHATSAPP] Failed to record order confirmation audit log:', err.message);
+  }
+
+  return {
+    ...dispatchResult,
+    whatsappUrl: bovatoOfficialWaUrl,
+    customerWhatsappUrl: customerWaUrl,
+    adminWhatsappUrl: bovatoOfficialWaUrl,
+    whatsappMessage: confirmationMsg,
+  };
+}
+
+/**
+ * 2. Send WhatsApp Order Shipped Notification via Meta Cloud API
+ * Template: order_shipped
+ * Variables: {{1}} = Order Number, {{2}} = AWB Code, {{3}} = Tracking URL
+ */
+async function sendOrderShippedWhatsApp({ order, force = false }) {
+  if (!order) return { success: false, error: 'Order object is required' };
+
+  if (!force && order.whatsappNotification?.shipped?.status === 'sent') {
+    console.log(`[WHATSAPP DEDUP] Order #${order.orderNumber || order._id} shipped notification already sent. Skipping.`);
+    return { success: true, skipped: true, reason: 'already_sent' };
+  }
+
+  const phone = order.shippingAddress?.phone || order.contactInfo?.phone;
+  if (!phone) {
+    const error = 'No recipient phone number on order';
+    await updateOrderNotificationStatus(order, 'shipped', 'failed', null, error);
+    return { success: false, error };
+  }
+
+  const { digits, e164, isValid } = normalizeToE164(phone);
+  if (!isValid) {
+    const error = `Invalid phone number: ${phone}`;
+    await updateOrderNotificationStatus(order, 'shipped', 'failed', null, error);
+    return { success: false, error };
+  }
+
+  const orderNumber = order.orderNumber || String(order._id).slice(-8).toUpperCase();
+  const awb = order.awbCode || order.trackingNumber || 'Available upon dispatch';
+  const trackingUrl = order.trackingLink || `https://www.bovato.in/orders/${orderNumber}`;
+
+  let dispatchResult = await sendMetaTemplateMessage({
+    toDigits: digits,
+    templateName: 'order_shipped',
+    languageCode: process.env.WHATSAPP_TEMPLATE_LANG || 'en',
+    bodyParams: [orderNumber, awb, trackingUrl],
+  });
+
+  const waStatus = dispatchResult.success ? 'sent' : 'failed';
+
+  await updateOrderNotificationStatus(
+    order,
+    'shipped',
+    waStatus,
+    dispatchResult.providerMessageId,
+    dispatchResult.error
+  );
+
+  const courier = order.courierName || 'Shiprocket Partner';
+  const customerName = order.shippingAddress?.recipient_name || 'Customer';
+  const shippedMsg = `🚀 *BOVATO — Order Dispatched!* 📦\n\nHi ${customerName} 👋,\nYour BOVATO order *#${orderNumber}* has been shipped and is on its way!\n\n🚚 *Courier Partner:* ${courier}\n🏷️ *AWB Tracking:* ${awb}\n🌐 *Track Shipment:* ${trackingUrl}\n\nThank you for choosing BOVATO! 🌿`;
+  const directWaUrl = `https://wa.me/${digits}?text=${encodeURIComponent(shippedMsg)}`;
+
+  try {
+    const OrderModel = require('../models/Order');
+    if (order._id) {
+      await OrderModel.findByIdAndUpdate(order._id, {
+        $set: {
+          whatsappUrl: directWaUrl,
+          'whatsappNotification.shipped.directWaUrl': directWaUrl,
+        },
+      });
+    }
+    order.whatsappUrl = directWaUrl;
+    if (order.whatsappNotification?.shipped) {
+      order.whatsappNotification.shipped.directWaUrl = directWaUrl;
+    }
+  } catch (syncErr) {
+    console.warn('[WHATSAPP] Failed to sync direct WhatsApp link to order:', syncErr.message);
+  }
+
+  try {
+    await WhatsAppMessage.create({
+      orderId: order._id,
+      phone: e164,
+      templateName: 'order_shipped',
+      messageType: 'order_shipped',
+      status: waStatus,
+      providerMessageId: dispatchResult.providerMessageId || '',
+      messageBody: shippedMsg,
+      sentAt: dispatchResult.success ? new Date() : undefined,
+      failedAt: dispatchResult.success ? undefined : new Date(),
+      errorMessage: dispatchResult.error || '',
+      rawResponse: dispatchResult.rawResponse,
+    });
+  } catch (err) {
+    console.warn('[WHATSAPP] Failed to record order shipped audit log:', err.message);
+  }
+
+  return {
+    ...dispatchResult,
+    whatsappUrl: directWaUrl,
+  };
+}
+
+/**
+ * 3. Send WhatsApp Order Out For Delivery Notification via Meta Cloud API
+ * Template: order_out_for_delivery
+ * Variables: {{1}} = Order Number, {{2}} = Tracking URL
+ */
+async function sendOrderOutForDeliveryWhatsApp({ order, force = false }) {
+  if (!order) return { success: false, error: 'Order object is required' };
+
+  if (!force && order.whatsappNotification?.outForDelivery?.status === 'sent') {
+    console.log(`[WHATSAPP DEDUP] Order #${order.orderNumber || order._id} out-for-delivery alert already sent. Skipping.`);
+    return { success: true, skipped: true, reason: 'already_sent' };
+  }
+
+  const phone = order.shippingAddress?.phone || order.contactInfo?.phone;
+  if (!phone) {
+    const error = 'No recipient phone number on order';
+    await updateOrderNotificationStatus(order, 'outForDelivery', 'failed', null, error);
+    return { success: false, error };
+  }
+
+  const { digits, e164, isValid } = normalizeToE164(phone);
+  if (!isValid) {
+    const error = `Invalid phone number: ${phone}`;
+    await updateOrderNotificationStatus(order, 'outForDelivery', 'failed', null, error);
+    return { success: false, error };
+  }
+
+  const orderNumber = order.orderNumber || String(order._id).slice(-8).toUpperCase();
+  const trackingUrl = order.trackingLink || `https://www.bovato.in/orders/${orderNumber}`;
+
+  let dispatchResult = await sendMetaTemplateMessage({
+    toDigits: digits,
+    templateName: 'order_out_for_delivery',
+    languageCode: process.env.WHATSAPP_TEMPLATE_LANG || 'en',
+    bodyParams: [orderNumber, trackingUrl],
+  });
+
+  const waStatus = dispatchResult.success ? 'sent' : 'failed';
+
+  await updateOrderNotificationStatus(
+    order,
+    'outForDelivery',
+    waStatus,
+    dispatchResult.providerMessageId,
+    dispatchResult.error
+  );
+
+  try {
+    await WhatsAppMessage.create({
+      orderId: order._id,
+      phone: e164,
+      templateName: 'order_out_for_delivery',
+      messageType: 'order_out_for_delivery',
+      status: waStatus,
+      providerMessageId: dispatchResult.providerMessageId || '',
+      messageBody: `Order #${orderNumber} is Out For Delivery | Track: ${trackingUrl}`,
+      sentAt: dispatchResult.success ? new Date() : undefined,
+      failedAt: dispatchResult.success ? undefined : new Date(),
+      errorMessage: dispatchResult.error || '',
+      rawResponse: dispatchResult.rawResponse,
+    });
+  } catch (err) {
+    console.warn('[WHATSAPP] Failed to record out-for-delivery audit log:', err.message);
+  }
+
+  return dispatchResult;
+}
+
+/**
+ * 4. Send WhatsApp Order Delivered Notification via Meta Cloud API
+ * Template: order_delivered
+ * Variables: {{1}} = Order Number
+ */
+async function sendOrderDeliveredWhatsApp({ order, force = false }) {
+  if (!order) return { success: false, error: 'Order object is required' };
+
+  if (!force && order.whatsappNotification?.delivered?.status === 'sent') {
+    console.log(`[WHATSAPP DEDUP] Order #${order.orderNumber || order._id} delivered notification already sent. Skipping.`);
+    return { success: true, skipped: true, reason: 'already_sent' };
+  }
+
+  const phone = order.shippingAddress?.phone || order.contactInfo?.phone;
+  if (!phone) {
+    const error = 'No recipient phone number on order';
+    await updateOrderNotificationStatus(order, 'delivered', 'failed', null, error);
+    return { success: false, error };
+  }
+
+  const { digits, e164, isValid } = normalizeToE164(phone);
+  if (!isValid) {
+    const error = `Invalid phone number: ${phone}`;
+    await updateOrderNotificationStatus(order, 'delivered', 'failed', null, error);
+    return { success: false, error };
+  }
+
+  const orderNumber = order.orderNumber || String(order._id).slice(-8).toUpperCase();
+
+  let dispatchResult = await sendMetaTemplateMessage({
+    toDigits: digits,
+    templateName: 'order_delivered',
+    languageCode: process.env.WHATSAPP_TEMPLATE_LANG || 'en',
+    bodyParams: [orderNumber],
+  });
+
+  const waStatus = dispatchResult.success ? 'sent' : 'failed';
+
+  await updateOrderNotificationStatus(
+    order,
+    'delivered',
+    waStatus,
+    dispatchResult.providerMessageId,
+    dispatchResult.error
+  );
+
+  try {
+    await WhatsAppMessage.create({
+      orderId: order._id,
+      phone: e164,
+      templateName: 'order_delivered',
+      messageType: 'order_delivered',
+      status: waStatus,
+      providerMessageId: dispatchResult.providerMessageId || '',
+      messageBody: `🎉 BOVATO — Order Delivered! Order #${orderNumber} has been successfully delivered. We hope you enjoy your new BOVATO products! Feel free to leave us a review or reply here for assistance. ✨🌿`,
+      sentAt: dispatchResult.success ? new Date() : undefined,
+      failedAt: dispatchResult.success ? undefined : new Date(),
+      errorMessage: dispatchResult.error || '',
+      rawResponse: dispatchResult.rawResponse,
+    });
+  } catch (err) {
+    console.warn('[WHATSAPP] Failed to record delivered audit log:', err.message);
+  }
+
+  return dispatchResult;
+}
+
+/**
+ * 5. Send WhatsApp Order Cancelled Notification via Meta Cloud API
+ * Template: order_cancelled
+ * Variables: {{1}} = Order Number
+ */
+async function sendOrderCancelledWhatsApp({ order, force = false }) {
+  if (!order) return { success: false, error: 'Order object is required' };
+
+  if (!force && order.whatsappNotification?.cancelled?.status === 'sent') {
+    console.log(`[WHATSAPP DEDUP] Order #${order.orderNumber || order._id} cancellation notification already sent. Skipping.`);
+    return { success: true, skipped: true, reason: 'already_sent' };
+  }
+
+  const phone = order.shippingAddress?.phone || order.contactInfo?.phone;
+  if (!phone) {
+    const error = 'No recipient phone number on order';
+    await updateOrderNotificationStatus(order, 'cancelled', 'failed', null, error);
+    return { success: false, error };
+  }
+
+  const { digits, e164, isValid } = normalizeToE164(phone);
+  if (!isValid) {
+    const error = `Invalid phone number: ${phone}`;
+    await updateOrderNotificationStatus(order, 'cancelled', 'failed', null, error);
+    return { success: false, error };
+  }
+
+  const orderNumber = order.orderNumber || String(order._id).slice(-8).toUpperCase();
+
+  let dispatchResult = await sendMetaTemplateMessage({
+    toDigits: digits,
+    templateName: 'order_cancelled',
+    languageCode: process.env.WHATSAPP_TEMPLATE_LANG || 'en',
+    bodyParams: [orderNumber],
+  });
+
+  const waStatus = dispatchResult.success ? 'sent' : 'failed';
+
+  await updateOrderNotificationStatus(
+    order,
+    'cancelled',
+    waStatus,
+    dispatchResult.providerMessageId,
+    dispatchResult.error
+  );
+
+  try {
+    await WhatsAppMessage.create({
+      orderId: order._id,
+      phone: e164,
+      templateName: 'order_cancelled',
+      messageType: 'order_cancelled',
+      status: waStatus,
+      providerMessageId: dispatchResult.providerMessageId || '',
+      messageBody: `Order #${orderNumber} Cancelled`,
+      sentAt: dispatchResult.success ? new Date() : undefined,
+      failedAt: dispatchResult.success ? undefined : new Date(),
+      errorMessage: dispatchResult.error || '',
+      rawResponse: dispatchResult.rawResponse,
+    });
+  } catch (err) {
+    console.warn('[WHATSAPP] Failed to record cancelled audit log:', err.message);
+  }
+
+  return dispatchResult;
+}
+
+/**
+ * Send Automated Order Status Notification (Delegates to dedicated template dispatchers)
  */
 async function sendOrderNotification({ order, eventType = 'confirmed', customMessage = null }) {
   if (!order) return { success: false, error: 'Order object is required' };
 
-  const validEvents = ['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled'];
   const cleanEvent = String(eventType).toLowerCase().trim();
 
+  // If no custom message provided, delegate directly to the official Meta Template handlers
+  if (!customMessage) {
+    if (cleanEvent === 'confirmed') return sendOrderConfirmationWhatsApp({ order });
+    if (cleanEvent === 'shipped') return sendOrderShippedWhatsApp({ order });
+    if (cleanEvent === 'out_for_delivery' || cleanEvent === 'outfordelivery') return sendOrderOutForDeliveryWhatsApp({ order });
+    if (cleanEvent === 'delivered') return sendOrderDeliveredWhatsApp({ order });
+    if (cleanEvent === 'cancelled') return sendOrderCancelledWhatsApp({ order });
+  }
+
+  const validEvents = ['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled', 'out_for_delivery'];
   if (!validEvents.includes(cleanEvent)) {
     return { success: false, error: `Invalid order event type: ${eventType}` };
   }
@@ -742,11 +1269,6 @@ async function sendManualCartWhatsApp({ cart, messageText, templateName = 'admin
   };
 }
 
-// Backward-compatible alias for order confirmation
-async function sendOrderConfirmationWhatsApp({ order }) {
-  return sendOrderNotification({ order, eventType: 'confirmed' });
-}
-
 /**
  * 8. Send Phone Verification Confirmation WhatsApp Message
  */
@@ -818,8 +1340,14 @@ module.exports = {
   formatWhatsAppNumber,
   getWhatsAppConfig,
   dispatchMetaMessage,
+  sendMetaTemplateMessage,
+  updateOrderNotificationStatus,
   sendOrderNotification,
   sendOrderConfirmationWhatsApp,
+  sendOrderShippedWhatsApp,
+  sendOrderOutForDeliveryWhatsApp,
+  sendOrderDeliveredWhatsApp,
+  sendOrderCancelledWhatsApp,
   sendTestMessage,
   sendWhatsAppOTP,
   sendLeadWelcomeOffer,

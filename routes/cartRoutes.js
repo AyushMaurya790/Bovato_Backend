@@ -383,12 +383,23 @@ router.post(
     }
 
     if (!cart && items && items.length > 0) {
+      const cleanItems = items.map((item) => ({
+        product: item.product || item.productId || null,
+        slug: item.slug || item.productSlug || 'bovato-item',
+        productSlug: item.productSlug || item.slug || '',
+        name: item.name || (item.slug ? item.slug.replace(/-/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase()) : 'BOVATO Product'),
+        price: Number(item.price) || 0,
+        mrp: Number(item.mrp) || Number(item.price) || 0,
+        qty: Math.max(1, Number(item.qty) || 1),
+        image: item.image || '',
+      }));
+
       // Create new cart in checkout_started
       cart = await AbandonedCart.create({
         cartId: cartId || `cart_${crypto.randomBytes(8).toString('hex')}`,
-        items,
-        totalValue: Number(totalValue) || 0,
-        subtotal: Number(totalValue) || 0,
+        items: cleanItems,
+        totalValue: Number(totalValue) || cleanItems.reduce((sum, i) => sum + i.price * i.qty, 0),
+        subtotal: Number(totalValue) || cleanItems.reduce((sum, i) => sum + i.price * i.qty, 0),
       });
     }
 

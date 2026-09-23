@@ -5,7 +5,14 @@ const Order = require('../models/Order');
 const Product = require('../models/Product');
 const User = require('../models/User');
 const shiprocketService = require('../services/shiprocketService');
-const { sendOrderConfirmationWhatsApp, sendOrderNotification } = require('../services/whatsappService');
+const {
+  sendOrderConfirmationWhatsApp,
+  sendOrderShippedWhatsApp,
+  sendOrderOutForDeliveryWhatsApp,
+  sendOrderDeliveredWhatsApp,
+  sendOrderCancelledWhatsApp,
+  sendOrderNotification,
+} = require('../services/whatsappService');
 const { SHIPPING_STATUSES, STATUS_LABELS } = require('../utils/shippingStatus');
 const { protect, optionalAuth, admin } = require('../middleware/authMiddleware');
 
@@ -133,21 +140,25 @@ router.post(
       },
       paymentMethod,
       itemsPrice: subtotal,
+      discount: Number(req.body.discount) || 0,
       shippingPrice: shipping,
       shippingCharge: shipping,
       packageWeight: totalWeight,
       packageDimensions: maxDimensions,
       totalPrice: total,
       isPaid: false,
-      orderStatus: req.body.status || 'confirmed',
+      paymentStatus: 'pending',
+      orderStatus: (paymentMethod === 'cod' || paymentMethod === 'cash on delivery') ? (req.body.status || 'confirmed') : 'pending',
       shippingStatus: 'PENDING',
       shippingProvider: 'Shiprocket',
     });
 
+    const isCodOrder = paymentMethod === 'cod' || paymentMethod === 'cash on delivery';
+
     // Automatic Shiprocket booking for COD orders (Prepaid orders book after Razorpay verification)
-    if (paymentMethod === 'cod') {
+    if (isCodOrder) {
       try {
-        console.log(`[SHIPROCKET] Auto-initiating shipment creation for COD Order #${order._id}...`);
+        console.log(`[SHIPROCKET] Auto-initiating shipment creation for COD Order #${order.orderNumber || order._id}...`);
         const srOrder = await shiprocketService.createShiprocketOrder(order);
         order.shiprocketOrderId = String(srOrder.order_id);
         order.shiprocketShipmentId = String(srOrder.shipment_id);
@@ -173,14 +184,11 @@ router.post(
       }
     }
 
-    // Automatic WhatsApp Order Confirmation (Dispatched for COD and Confirmed/Paid orders)
-    const isCodOrder = paymentMethod === 'cod' || paymentMethod === 'cash on delivery';
-    if (isCodOrder || order.isPaid || order.orderStatus === 'confirmed') {
-      try {
-        await sendOrderConfirmationWhatsApp({ order });
-      } catch (waErr) {
-        console.warn('[WHATSAPP] Failed to dispatch order confirmation:', waErr.message);
-      }
+    // Automatic WhatsApp Order Confirmation (Generates links & dispatches confirmation for COD and paid orders)
+    try {
+      await sendOrderConfirmationWhatsApp({ order, force: isCodOrder || order.isPaid });
+    } catch (waErr) {
+      console.warn('[WHATSAPP] Failed to process order confirmation:', waErr.message);
     }
 
     // Automatic Abandoned Cart Recovery Hook
@@ -355,6 +363,8 @@ router.get(
     if (!order) {
       order = await Order.findOne({
         $or: [
+          { orderNumber: req.params.id },
+          { orderNumber: req.params.id.toUpperCase() },
           { supabaseOrderId: req.params.id },
           { awbCode: req.params.id },
           { shiprocketOrderId: req.params.id },
@@ -364,8 +374,9 @@ router.get(
     }
 
     if (order) {
-      // Allow access if guest or owner or admin
-      if (!order.user || !req.user || order.user._id.toString() === req.user._id.toString() || req.user.isAdmin) {
+      const isOrderNumMatch = (order.orderNumber && (req.params.id === order.orderNumber || req.params.id.toUpperCase() === order.orderNumber));
+      // Allow access if guest, order number match (from tracking link), owner, or admin
+      if (!order.user || !req.user || isOrderNumMatch || order.user._id.toString() === req.user._id.toString() || req.user.isAdmin) {
         res.json(order);
       } else {
         res.status(401);
@@ -378,9 +389,9 @@ router.get(
   })
 );
 
-// @desc    Get complete order tracking details by Order ID
+// @desc    Get complete order tracking details by Order ID or Order Number
 // @route   GET /api/orders/:id/tracking
-// @access  Public / Private (With Strict Customer Ownership Check)
+// @access  Public / Private (With Customer Ownership / Order Number Check)
 router.get(
   '/:id/tracking',
   optionalAuth,
@@ -392,6 +403,8 @@ router.get(
     if (!order) {
       order = await Order.findOne({
         $or: [
+          { orderNumber: req.params.id },
+          { orderNumber: req.params.id.toUpperCase() },
           { supabaseOrderId: req.params.id },
           { awbCode: req.params.id },
           { shiprocketOrderId: req.params.id },
@@ -406,8 +419,10 @@ router.get(
       throw new Error('Order not found');
     }
 
-    // 1. Strict Customer Ownership Check
-    if (order.user) {
+    // 1. Customer Ownership / WhatsApp Tracking Token / Order Number Check
+    const isOrderNumLookup = (order.orderNumber && req.params.id.toUpperCase() === order.orderNumber.toUpperCase());
+
+    if (order.user && !isOrderNumLookup) {
       const isOwner = req.user && (order.user._id || order.user).toString() === req.user._id.toString();
       const isAdmin = req.user && req.user.isAdmin;
       const guestEmail = req.headers['x-guest-email'] || req.query.email;
@@ -785,6 +800,148 @@ router.put(
     } else {
       res.status(404);
       throw new Error('Order not found');
+    }
+  })
+);
+
+// @desc    Admin retry failed WhatsApp notification
+// @route   POST /api/orders/:id/retry-whatsapp
+// @access  Private/Admin
+router.post(
+  '/:id/retry-whatsapp',
+  protect,
+  admin,
+  asyncHandler(async (req, res) => {
+    let order = null;
+    if (mongoose.Types.ObjectId.isValid(req.params.id)) {
+      order = await Order.findById(req.params.id);
+    }
+    if (!order) {
+      order = await Order.findOne({
+        $or: [
+          { orderNumber: req.params.id },
+          { orderNumber: req.params.id.toUpperCase() },
+        ],
+      });
+    }
+
+    if (!order) {
+      res.status(404);
+      throw new Error('Order not found');
+    }
+
+    const notificationType = (req.body.notificationType || req.body.type || 'order_confirmation').toLowerCase();
+    let dispatchResult;
+
+    switch (notificationType) {
+      case 'order_shipped':
+      case 'shipped':
+        dispatchResult = await sendOrderShippedWhatsApp({ order, force: true });
+        break;
+      case 'order_out_for_delivery':
+      case 'out_for_delivery':
+      case 'outfordelivery':
+        dispatchResult = await sendOrderOutForDeliveryWhatsApp({ order, force: true });
+        break;
+      case 'order_delivered':
+      case 'delivered':
+        dispatchResult = await sendOrderDeliveredWhatsApp({ order, force: true });
+        break;
+      case 'order_cancelled':
+      case 'cancelled':
+        dispatchResult = await sendOrderCancelledWhatsApp({ order, force: true });
+        break;
+      case 'order_confirmation':
+      case 'confirmation':
+      default:
+        dispatchResult = await sendOrderConfirmationWhatsApp({ order, force: true });
+        break;
+    }
+
+    const updatedOrder = await Order.findById(order._id);
+    res.json({
+      success: dispatchResult.success,
+      notificationType,
+      providerMessageId: dispatchResult.providerMessageId || null,
+      error: dispatchResult.error || null,
+      whatsappNotification: updatedOrder.whatsappNotification,
+      order: updatedOrder,
+    });
+  })
+);
+
+// @desc    Admin retry failed Shiprocket order creation without duplicates
+// @route   POST /api/orders/:id/retry-shiprocket
+// @access  Private/Admin
+router.post(
+  '/:id/retry-shiprocket',
+  protect,
+  admin,
+  asyncHandler(async (req, res) => {
+    let order = null;
+    if (mongoose.Types.ObjectId.isValid(req.params.id)) {
+      order = await Order.findById(req.params.id);
+    }
+    if (!order) {
+      order = await Order.findOne({
+        $or: [
+          { orderNumber: req.params.id },
+          { orderNumber: req.params.id.toUpperCase() },
+        ],
+      });
+    }
+
+    if (!order) {
+      res.status(404);
+      throw new Error('Order not found');
+    }
+
+    // If order already has both Shiprocket Order ID and AWB, return idempotently
+    if (order.shiprocketOrderId && order.awbCode) {
+      return res.json({
+        success: true,
+        message: 'Shiprocket order and AWB already exist for this order.',
+        order,
+      });
+    }
+
+    try {
+      // 1. Create Shiprocket order if not yet created
+      if (!order.shiprocketOrderId) {
+        console.log(`[SHIPROCKET RETRY] Creating order #${order.orderNumber || order._id}...`);
+        const srOrder = await shiprocketService.createShiprocketOrder(order);
+        order.shiprocketOrderId = String(srOrder.order_id);
+        order.shiprocketShipmentId = String(srOrder.shipment_id);
+        order.shippingStatus = 'READY_TO_SHIP';
+        order.shippingError = null;
+      }
+
+      // 2. Assign AWB if not yet assigned
+      if (order.shiprocketShipmentId && !order.awbCode) {
+        console.log(`[SHIPROCKET RETRY] Assigning AWB for shipment #${order.shiprocketShipmentId}...`);
+        const awbData = await shiprocketService.assignAWB(order.shiprocketShipmentId);
+        order.awbCode = awbData.awb_code;
+        order.courierName = awbData.courier_name;
+        order.trackingNumber = awbData.awb_code;
+        order.shippingStatus = 'AWB_ASSIGNED';
+        order.shippingError = null;
+      }
+
+      await order.save();
+
+      res.json({
+        success: true,
+        message: 'Shiprocket order fulfillment created/updated successfully',
+        order,
+      });
+    } catch (err) {
+      order.shippingError = err.message;
+      await order.save();
+      return res.status(400).json({
+        success: false,
+        error: `Shiprocket retry failed: ${err.message}`,
+        order,
+      });
     }
   })
 );

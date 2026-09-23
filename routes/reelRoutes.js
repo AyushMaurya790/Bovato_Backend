@@ -88,15 +88,15 @@ const DEFAULT_AI_REELS = [
 ];
 
 // @desc    Get active reels for storefront
-// @route   GET /api/reels
+// @route   GET /api/reels & GET /api/reels/feed
 // @access  Public
-router.get(
-  '/',
-  asyncHandler(async (req, res) => {
-    const reels = await Reel.find({ isActive: true }).sort({ order: 1, createdAt: -1 });
-    res.json(reels);
-  })
-);
+const getActiveReels = asyncHandler(async (req, res) => {
+  const reels = await Reel.find({ isActive: true }).sort({ order: 1, createdAt: -1 });
+  res.json(reels);
+});
+
+router.get('/', getActiveReels);
+router.get('/feed', getActiveReels);
 
 // @desc    Get all reels for admin panel
 // @route   GET /api/reels/admin

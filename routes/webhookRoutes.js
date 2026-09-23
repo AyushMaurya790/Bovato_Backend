@@ -6,13 +6,20 @@ const router = express.Router();
 
 const { normalizeShiprocketStatus } = require('../utils/shippingStatus');
 
+const {
+  sendOrderShippedWhatsApp,
+  sendOrderOutForDeliveryWhatsApp,
+  sendOrderDeliveredWhatsApp,
+  sendOrderCancelledWhatsApp,
+} = require('../services/whatsappService');
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SHIPROCKET WEBHOOK RECEIVER
-// @route   POST /api/webhooks/shiprocket
+// Supports: POST /api/webhooks/shiprocket & POST /api/shiprocket/webhook
 // @access  Public (Webhook)
 // ─────────────────────────────────────────────────────────────────────────────
 router.post(
-  '/shiprocket',
+  ['/shiprocket', '/webhook', '/'],
   asyncHandler(async (req, res) => {
     const payload = req.body;
     console.log('[SHIPROCKET WEBHOOK] Received event:', JSON.stringify(payload));
@@ -30,7 +37,7 @@ router.post(
     const query = [];
     if (awb) query.push({ awbCode: awb }, { trackingNumber: awb });
     if (shipmentId) query.push({ shiprocketShipmentId: shipmentId });
-    if (orderId) query.push({ shiprocketOrderId: orderId });
+    if (orderId) query.push({ shiprocketOrderId: orderId }, { orderNumber: orderId });
 
     const order = await Order.findOne({ $or: query });
 
@@ -82,12 +89,28 @@ router.post(
     });
 
     await order.save();
-    console.log(`[SHIPROCKET WEBHOOK] Updated Order #${order._id} from ${prevStatus} to ${normalizedStatus}`);
+    console.log(`[SHIPROCKET WEBHOOK] Updated Order #${order.orderNumber || order._id} from ${prevStatus} to ${normalizedStatus}`);
+
+    // Trigger corresponding WhatsApp templates based on Shiprocket status transition (Idempotent)
+    try {
+      if (normalizedStatus === 'PICKED_UP' || normalizedStatus === 'IN_TRANSIT' || normalizedStatus === 'SHIPPED') {
+        await sendOrderShippedWhatsApp({ order });
+      } else if (normalizedStatus === 'OUT_FOR_DELIVERY') {
+        await sendOrderOutForDeliveryWhatsApp({ order });
+      } else if (normalizedStatus === 'DELIVERED') {
+        await sendOrderDeliveredWhatsApp({ order });
+      } else if (normalizedStatus === 'CANCELLED') {
+        await sendOrderCancelledWhatsApp({ order });
+      }
+    } catch (waErr) {
+      console.warn(`[WHATSAPP WEBHOOK TRIGGER] Error dispatching WhatsApp notification for ${normalizedStatus}:`, waErr.message);
+    }
 
     res.status(200).json({
       received: true,
       success: true,
       orderId: order._id,
+      orderNumber: order.orderNumber,
       newStatus: normalizedStatus,
     });
   })

@@ -40,6 +40,48 @@ const handleRecommend = asyncHandler(async (req, res) => {
 router.post('/recommend', handleRecommend);
 router.post('/recommendations', handleRecommend);
 
+// @desc    Get skin quiz questions
+// @route   GET /api/quiz/questions
+// @access  Public
+const getQuizQuestions = (req, res) => {
+  res.json([
+    {
+      id: 'skin',
+      q: 'How would you describe your skin?',
+      options: [
+        { label: 'Oily', concerns: ['Oily Skin', 'Acne'], targets: ['bright-up-face-wash'] },
+        { label: 'Dry', concerns: ['Dry Skin'], targets: ['hydra-face-cream'] },
+        { label: 'Combination', concerns: ['Oily Skin', 'Dull Skin'], targets: ['bright-up-face-wash', 'hydra-face-cream'] },
+        { label: 'Sensitive', concerns: ['Dry Skin', 'Sun Protection'], targets: ['hydra-face-cream', 'daily-defense-spf-50'] },
+      ],
+    },
+    {
+      id: 'concern',
+      q: "What's your #1 concern right now?",
+      options: [
+        { label: 'Acne & breakouts', concerns: ['Acne', 'Oily Skin'], targets: ['bright-up-face-wash', 'd-tan-cream'] },
+        { label: 'Dullness & tan', concerns: ['Dull Skin', 'Tanning'], targets: ['d-tan-cream', 'bright-up-face-wash'] },
+        { label: 'Dryness', concerns: ['Dry Skin'], targets: ['hydra-face-cream'] },
+        { label: 'Sun damage', concerns: ['Sun Protection', 'Tanning'], targets: ['daily-defense-spf-50'] },
+        { label: 'Instant glow', concerns: ['Dull Skin'], targets: ['instant-glow-cream'] },
+      ],
+    },
+    {
+      id: 'hair',
+      q: 'Hair & beard goals?',
+      options: [
+        { label: 'Reduce hair fall', concerns: ['Hair Fall'], targets: ['anti-dandruff-shampoo'] },
+        { label: 'Fuller beard growth', concerns: ['Patchy Beard'], targets: ['beard-growth-oil'] },
+        { label: 'Dandruff control', concerns: ['Dandruff'], targets: ['anti-dandruff-shampoo'] },
+        { label: 'Healthy daily grooming', concerns: ['Daily Refresh'], targets: ['energizing-body-wash'] },
+      ],
+    },
+  ]);
+};
+
+router.get('/questions', getQuizQuestions);
+router.get('/', getQuizQuestions);
+
 // @desc    Save quiz result and calculate recommendations
 // @route   POST /api/quiz
 // @access  Public / Optional Auth
